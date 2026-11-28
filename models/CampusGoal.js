@@ -58,6 +58,11 @@ const CampusGoal = sequelize.define(
       allowNull: false,
       defaultValue: [],
     },
+    pptLayout: {
+      type: DataTypes.JSONB,
+      allowNull: true,
+      defaultValue: null,
+    },
   },
   {
     tableName: "CampusGoal",

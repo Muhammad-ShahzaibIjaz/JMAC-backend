@@ -4,7 +4,7 @@ const { createLog } = require("../utils/auditLogger");
 const { getUserName } = require('./userController');
 
 const createCampusGoal = async (req, res) => {
-    const { templateId, goalName, goalYear = null, sheetId = null, populationGoals = {}, goalType = 'awarding', totalPopulationMappings = [] } = req.body;
+    const { templateId, goalName, goalYear = null, sheetId = null, populationGoals = {}, goalType = 'awarding', totalPopulationMappings = [], pptLayout = null } = req.body;
     const username = await getUserName(req.userId);
     try {
         if (!templateId || !goalName) {
@@ -26,7 +26,8 @@ const createCampusGoal = async (req, res) => {
             sheetId, // lock the data snapshot this goal was built from
             populationGoals,
             goalType,
-            totalPopulationMappings
+            totalPopulationMappings,
+            pptLayout
         });
         await createLog({
             action: 'CREATE_CAMPUS_GOAL',
@@ -50,7 +51,7 @@ const createCampusGoal = async (req, res) => {
 const updateCampusGoal = async (req, res) => {
     const { goalId } = req.params;
     // goalType/goalYear accepted (optional) so an awarding goal keeps its type/year on update.
-    const { goalName, goalYear, sheetId, populationGoals, goalType, totalPopulationMappings = [] } = req.body;
+    const { goalName, goalYear, sheetId, populationGoals, goalType, totalPopulationMappings = [], pptLayout } = req.body;
     const username = await getUserName(req.userId);
     try {
         const campusGoal = await CampusGoal.findByPk(goalId);
@@ -64,6 +65,7 @@ const updateCampusGoal = async (req, res) => {
         campusGoal.populationGoals = populationGoals || campusGoal.populationGoals;
         campusGoal.goalType = goalType || campusGoal.goalType;
         campusGoal.totalPopulationMappings = totalPopulationMappings || campusGoal.totalPopulationMappings;
+        if (pptLayout !== undefined) campusGoal.pptLayout = pptLayout;
         await campusGoal.save();
         await createLog({
             action: 'UPDATE_CAMPUS_GOAL',
