@@ -665,6 +665,12 @@ async function getCategoryStats(req, res) {
   }
 }
 
+
+function normalize(str) {
+  return str.toLowerCase().replace(/[_\s]/g, '');
+}
+
+
 function prepareExportData(structuredData, nestedHeaders = [], exportOptions = {}) {
   const { includeHeaders = true, exportType = 'student_ids' } = exportOptions;
 
