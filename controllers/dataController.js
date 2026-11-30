@@ -3583,22 +3583,32 @@ async function evaluateSheetDataWithConditions(req, res) {
     const evalHeaderById = new Map(evaluationHeaders.map(h => [h.id, h]));
     const displayHeaderById = new Map(sortedHeaders.map(h => [h.id, h]));
 
-    // ⚡ Pre-normalize once: the filter header names, and the display header names.
-    const normalizedFilterNames = headers.map(normalizeKey);            // for evaluation
+    // ⚡ Pre-normalize once.
+    const normalizedFilterNames = headers.map(normalizeKey);
     const normalizedDisplayHeaders = sortedHeaders.map(h => ({
       ...h,
       _normalizedName: normalizeKey(h.name),
     }));
 
-    // 🔹 Step 2: Fetch SheetData for evaluation headers only
-    // ⚡ attributes trimmed to exactly what's needed (less row width = less transfer/heap)
+    // 🔹 Step 2: Universe of REAL student rows.
+    // Distinct rowIndices that exist via ANY header — gap-safe (deleted rows are absent),
+    // and includes rows whose filter cell is missing but who exist via other columns.
+    const realRows = await SheetData.findAll({
+      where: { sheetId, headerId: { [Op.in]: allHeaderIds } },
+      attributes: ['rowIndex'],
+      group: ['rowIndex'],
+      raw: true,
+    });
+    const realRowIndices = realRows.map(r => r.rowIndex);
+
+    // 🔹 Step 3: Fetch SheetData for evaluation headers only (existing cells).
     const sheetDataForEvaluation = await SheetData.findAll({
       where: { sheetId, headerId: { [Op.in]: evaluationHeaderIds } },
       attributes: ['rowIndex', 'value', 'headerId'],
       raw: true,
     });
 
-    // 🔹 Step 3: Organize data row-wise (O(1) header lookup)
+    // 🔹 Step 4: Organize evaluation data row-wise (O(1) header lookup).
     const evalRows = new Map();
     for (const entry of sheetDataForEvaluation) {
       const header = evalHeaderById.get(entry.headerId);
@@ -3609,9 +3619,12 @@ async function evaluateSheetDataWithConditions(req, res) {
       row[normalizedName] = { value: entry.value };
     }
 
-    // 🔹 Step 4: Evaluate ONLY over rows that physically exist (no 1..maxRowIndex).
+    // 🔹 Step 5: Evaluate over REAL student rows (not just rows that have the filter cell).
+    // A real row with no target cell → defaults to { value: null } → isNull matches it.
+    // Deleted/gap rows are absent from realRowIndices → no phantoms.
     const matchingRowIndices = [];
-    for (const [rowIndex, rowData] of evalRows) {
+    for (const rowIndex of realRowIndices) {
+      const rowData = evalRows.get(rowIndex) || {};
       const filteredRowData = {};
       for (let i = 0; i < normalizedFilterNames.length; i++) {
         const key = normalizedFilterNames[i];
@@ -3622,9 +3635,8 @@ async function evaluateSheetDataWithConditions(req, res) {
       }
     }
 
-    // 🔹 Step 5: Sort before pagination (only when requested)
+    // 🔹 Step 6: Sort before pagination (only when requested).
     if (sortHeader && sortOrder) {
-      // ⚡ Only fetch sort values for MATCHING rows (already the case — kept)
       const sortData = await SheetData.findAll({
         where: { sheetId, headerId: sortHeader, rowIndex: { [Op.in]: matchingRowIndices } },
         attributes: ['rowIndex', 'value'],
@@ -3659,8 +3671,7 @@ async function evaluateSheetDataWithConditions(req, res) {
 
       const asc = sortOrder.toLowerCase() === 'asc';
 
-      // ⚡ Precompute sort keys once (Schwartzian transform) so normalizeForSort
-      //    isn't called ~2×N×logN times during the sort.
+      // ⚡ Precompute sort keys once (Schwartzian transform).
       const decorated = matchingRowIndices.map(ri => ({
         ri,
         key: normalizeForSort(valueMap.get(ri)),
@@ -3678,11 +3689,13 @@ async function evaluateSheetDataWithConditions(req, res) {
         return asc ? cmp : -cmp;
       });
 
-      // write back sorted order
       for (let i = 0; i < decorated.length; i++) matchingRowIndices[i] = decorated[i].ri;
+    } else {
+      // Keep a stable ascending order when not sorting.
+      matchingRowIndices.sort((a, b) => a - b);
     }
 
-    // 🔹 Step 6: Paginate
+    // 🔹 Step 7: Paginate.
     const start = (currentPage - 1) * pageSize;
     const paginatedRowIndices = matchingRowIndices.slice(start, start + pageSize);
 
@@ -3691,14 +3704,13 @@ async function evaluateSheetDataWithConditions(req, res) {
       sequentialRowIndex: start + i + 1,
     }));
 
-    // 🔹 Step 7: Fetch display cells ONLY for the 30 paginated rows
+    // 🔹 Step 8: Fetch display cells ONLY for the paginated rows.
     const sheetDataForDisplay = await SheetData.findAll({
       where: { sheetId, headerId: { [Op.in]: allHeaderIds }, rowIndex: { [Op.in]: paginatedRowIndices } },
       attributes: ['id', 'rowIndex', 'value', 'headerId'],
       raw: true,
     });
 
-    // ⚡ O(1) header lookup on display build
     const finalRows = new Map();
     for (const entry of sheetDataForDisplay) {
       const header = displayHeaderById.get(entry.headerId);
@@ -3709,7 +3721,7 @@ async function evaluateSheetDataWithConditions(req, res) {
       row[normalizedName] = { value: entry.value, id: entry.id };
     }
 
-    // 🔹 Step 8: Build response
+    // 🔹 Step 9: Build response.
     const responseHeaders = normalizedDisplayHeaders.map(header => {
       const normalizedName = header._normalizedName;
       const headerData = sequentialRowIndices.map(({ originalRowIndex, sequentialRowIndex }) => {
@@ -3745,7 +3757,7 @@ async function evaluateSheetDataWithConditions(req, res) {
         currentPage,
         pageSize,
         totalRows: matchingRowIndices.length,
-        fullTotalRows: evalRows.size,
+        fullTotalRows: realRowIndices.length,
         totalPages: Math.ceil(matchingRowIndices.length / pageSize),
       },
     });
