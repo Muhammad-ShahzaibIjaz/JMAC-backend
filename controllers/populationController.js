@@ -8,6 +8,7 @@ const math = require('mathjs');
 const { OperationLog, SheetDataSnapshot } = require('../models');
 const { createExcelFile } = require('../services/SheetService');
 const { countBaseHeaderValues, getAllBaseHeaderValues, sortByType, detectType, splitIntoBuckets, extractRange, looselyNormalize, splitByCount, splitIntoValueAwareBuckets} = require('../utils/rangeHelper');
+const { sortHeadersFlexibleMatch } = require('./dataController')
 const fs = require('fs');
 
 const categorizer = async (req, res) => {
@@ -692,10 +693,12 @@ async function exportStudentData(req, res) {
       exportOptions
     );
 
+    const sortedHeaders = sortHeadersFlexibleMatch(headers);
+
     console.log("Filtered data count for export:", categoryData.length);
 
     // Step 2: Create Excel file
-    const filePath = await createExcelFile(headers, categoryData, includeHeaders, exportOptions.exportType);
+    const filePath = await createExcelFile(sortedHeaders, categoryData, includeHeaders, exportOptions.exportType);
     res.download(filePath, err => {
       if (err) {
         console.error('Download failed:', err);

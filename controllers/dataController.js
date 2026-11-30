@@ -8307,5 +8307,6 @@ module.exports = {
   evaluateSheetDataPreview,
   getFICECodes,
   updateFICEInstitutionalCode,
-  getTemplateDataWithExcelByRows
+  getTemplateDataWithExcelByRows,
+  sortHeadersFlexibleMatch
 };
