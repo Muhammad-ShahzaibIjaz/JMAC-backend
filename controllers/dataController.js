@@ -1102,7 +1102,7 @@ async function exportDataWithConditions(req, res) {
       });
 
       // Evaluate conditions across all rows
-      for (let rowIndex = 1; rowIndex <= maxRowIndex; rowIndex++) {
+      for (let rowIndex = 0; rowIndex <= maxRowIndex; rowIndex++) {
         const rowData = evalRows.get(rowIndex) || {};
         const filteredRowData = {};
 
@@ -1120,7 +1120,7 @@ async function exportDataWithConditions(req, res) {
       }
     } else {
       // If no conditions, include all rows
-      for (let rowIndex = 1; rowIndex <= maxRowIndex; rowIndex++) {
+      for (let rowIndex = 0; rowIndex <= maxRowIndex; rowIndex++) {
         matchingRowIndices.push(rowIndex);
       }
     }
@@ -3566,207 +3566,165 @@ async function evaluateSheetDataWithConditions(req, res) {
     if (!templateId || !sheetId) {
       return res.status(400).json({ error: 'templateId and sheetId are required' });
     }
-    // 🔹 Step 1: Fetch headers from DB
-    const allHeaders = await Header.findAll({
-      where: {
-        templateId
-      },
-      raw: true,
-    });
-    const evaluationHeaders = allHeaders.filter(h => headers.includes(h.name));
 
+    // 🔹 Step 1: Fetch headers
+    const allHeaders = await Header.findAll({ where: { templateId }, raw: true });
     if (allHeaders.length === 0) {
       return res.status(404).json({ error: 'No headers found for the template' });
     }
 
+    const evaluationHeaders = allHeaders.filter(h => headers.includes(h.name));
     const sortedHeaders = sortHeadersFlexibleMatch(allHeaders);
 
-    // 🔹 Step 2: Build header lookup
     const evaluationHeaderIds = evaluationHeaders.map(h => h.id);
     const allHeaderIds = sortedHeaders.map(h => h.id);
 
-    // 🔹 Step 2: Get max row index
-    const [result] = await sequelize.query(`
-      SELECT MAX("rowIndex") AS "maxRow"
-      FROM "SheetData"
-      WHERE "sheetId" = :sheetId
-        AND "headerId" IN (
-          SELECT "id" FROM "Header" WHERE "templateId" = :templateId
-        )
-    `, {
-      replacements: { sheetId, templateId },
-      type: QueryTypes.SELECT
-    });
+    // ⚡ O(1) header lookups (was .find() inside loops)
+    const evalHeaderById = new Map(evaluationHeaders.map(h => [h.id, h]));
+    const displayHeaderById = new Map(sortedHeaders.map(h => [h.id, h]));
 
-    const maxRowIndex = result.maxRow ?? 0;
+    // ⚡ Pre-normalize once: the filter header names, and the display header names.
+    const normalizedFilterNames = headers.map(normalizeKey);            // for evaluation
+    const normalizedDisplayHeaders = sortedHeaders.map(h => ({
+      ...h,
+      _normalizedName: normalizeKey(h.name),
+    }));
 
-
-
-    // 🔹 Step 3: Fetch SheetData for all relevant headers
+    // 🔹 Step 2: Fetch SheetData for evaluation headers only
+    // ⚡ attributes trimmed to exactly what's needed (less row width = less transfer/heap)
     const sheetDataForEvaluation = await SheetData.findAll({
-      where: {
-        sheetId,
-        headerId: { [Op.in]: evaluationHeaderIds }
-      },
+      where: { sheetId, headerId: { [Op.in]: evaluationHeaderIds } },
+      attributes: ['rowIndex', 'value', 'headerId'],
       raw: true,
     });
 
-    // 🔹 Step 4: Organize data row-wise
-    const evalRows = new Map(); // rowIndex → { headerName → { value, id } }
-    sheetDataForEvaluation.forEach(entry => {
-      const header = evaluationHeaders.find(h => h.id === entry.headerId);
+    // 🔹 Step 3: Organize data row-wise (O(1) header lookup)
+    const evalRows = new Map();
+    for (const entry of sheetDataForEvaluation) {
+      const header = evalHeaderById.get(entry.headerId);
+      if (!header) continue;
       const normalizedName = normalizeKey(header.name);
-      const row = evalRows.get(entry.rowIndex) || {};
-      row[normalizedName] = { value: entry.value, id: entry.id };
-      evalRows.set(entry.rowIndex, row);
-    });
-
-    // 🔹 Step 5: Evaluate conditions
-    const matchingRowIndices = [];
-    const errorRowIndices = [];
-
-    // 🔹 Step 6: Evaluate conditions across all rows
-
-    for (let rowIndex = 1; rowIndex <= maxRowIndex; rowIndex++) {
-      const rowData = evalRows.get(rowIndex) || {};
-      const filteredRowData = {};
-
-      for (const name of headers) {
-        const normalized = normalizeKey(name);
-        filteredRowData[normalized] = rowData[normalized] ?? { value: null };
-      }
-
-      const isValid = evaluateConditions(filteredRowData, conditions);
-      if (isValid) matchingRowIndices.push(rowIndex);
+      let row = evalRows.get(entry.rowIndex);
+      if (!row) { row = {}; evalRows.set(entry.rowIndex, row); }
+      row[normalizedName] = { value: entry.value };
     }
 
-    // 🔹 Step 6: Sorting before pagination
+    // 🔹 Step 4: Evaluate ONLY over rows that physically exist (no 1..maxRowIndex).
+    const matchingRowIndices = [];
+    for (const [rowIndex, rowData] of evalRows) {
+      const filteredRowData = {};
+      for (let i = 0; i < normalizedFilterNames.length; i++) {
+        const key = normalizedFilterNames[i];
+        filteredRowData[key] = rowData[key] ?? { value: null };
+      }
+      if (evaluateConditions(filteredRowData, conditions)) {
+        matchingRowIndices.push(rowIndex);
+      }
+    }
+
+    // 🔹 Step 5: Sort before pagination (only when requested)
     if (sortHeader && sortOrder) {
-      // Fetch values for sortHeader for all matching rows
+      // ⚡ Only fetch sort values for MATCHING rows (already the case — kept)
       const sortData = await SheetData.findAll({
-        where: {
-          sheetId,
-          headerId: sortHeader,
-          rowIndex: { [Op.in]: matchingRowIndices }
-        },
+        where: { sheetId, headerId: sortHeader, rowIndex: { [Op.in]: matchingRowIndices } },
+        attributes: ['rowIndex', 'value'],
         raw: true,
       });
 
       const valueMap = new Map();
-      sortData.forEach(entry => {
-        valueMap.set(entry.rowIndex, entry.value);
-      });
+      for (const entry of sortData) valueMap.set(entry.rowIndex, entry.value);
 
-      // Helper: normalize values for type-aware comparison
       const normalizeForSort = (val) => {
         if (val == null || val == 'null' || val == 'NULL') return null;
         const str = String(val).trim();
-
-        // Try numeric
-        if (!isNaN(str) && str !== '' && str !== 'Blanks' && str !== 'blank') {
-          return Number(str);
-        }
-
-        // Try date
+        if (!isNaN(str) && str !== '' && str !== 'Blanks' && str !== 'blank') return Number(str);
         const date = Date.parse(str);
-        if (!isNaN(date)) {
-          return new Date(date).getTime();
-        }
-
-        // Fallback: string
+        if (!isNaN(date)) return new Date(date).getTime();
         return str;
       };
 
-      // Natural compare: splits into chunks of digits vs letters
       const naturalCompare = (a, b) => {
         const chunkify = (t) => t.toString().match(/(\d+|\D+)/g) || [];
         const aa = chunkify(a.toLowerCase());
         const bb = chunkify(b.toLowerCase());
-
         for (let i = 0; i < Math.min(aa.length, bb.length); i++) {
           const x = aa[i], y = bb[i];
           if (x === y) continue;
-
-          // If both chunks are numbers, compare numerically
           const nx = Number(x), ny = Number(y);
-          if (!isNaN(nx) && !isNaN(ny)) {
-            return nx - ny;
-          }
-          // Otherwise compare as strings
+          if (!isNaN(nx) && !isNaN(ny)) return nx - ny;
           return x.localeCompare(y);
         }
         return aa.length - bb.length;
       };
 
-      matchingRowIndices.sort((a, b) => {
-        const valA = normalizeForSort(valueMap.get(a));
-        const valB = normalizeForSort(valueMap.get(b));
+      const asc = sortOrder.toLowerCase() === 'asc';
 
+      // ⚡ Precompute sort keys once (Schwartzian transform) so normalizeForSort
+      //    isn't called ~2×N×logN times during the sort.
+      const decorated = matchingRowIndices.map(ri => ({
+        ri,
+        key: normalizeForSort(valueMap.get(ri)),
+      }));
+
+      decorated.sort((a, b) => {
+        const valA = a.key, valB = b.key;
         if (valA == null && valB == null) return 0;
-        if (valA == null) return sortOrder.toLowerCase() === 'asc' ? 1 : -1;
-        if (valB == null) return sortOrder.toLowerCase() === 'asc' ? -1 : 1;
-
+        if (valA == null) return asc ? 1 : -1;
+        if (valB == null) return asc ? -1 : 1;
         let cmp;
-        if (typeof valA === 'number' && typeof valB === 'number') {
-          cmp = valA - valB;
-        } else if (typeof valA === 'string' && typeof valB === 'string') {
-          cmp = naturalCompare(valA, valB);
-        } else {
-          cmp = valA > valB ? 1 : valA < valB ? -1 : 0;
-        }
-
-        return sortOrder.toLowerCase() === 'asc' ? cmp : -cmp;
+        if (typeof valA === 'number' && typeof valB === 'number') cmp = valA - valB;
+        else if (typeof valA === 'string' && typeof valB === 'string') cmp = naturalCompare(valA, valB);
+        else cmp = valA > valB ? 1 : valA < valB ? -1 : 0;
+        return asc ? cmp : -cmp;
       });
+
+      // write back sorted order
+      for (let i = 0; i < decorated.length; i++) matchingRowIndices[i] = decorated[i].ri;
     }
 
-
-    // 🔹 Step 6: Apply pagination
+    // 🔹 Step 6: Paginate
     const start = (currentPage - 1) * pageSize;
-    const end = start + pageSize;
-    const paginatedRowIndices = matchingRowIndices.slice(start, end);
+    const paginatedRowIndices = matchingRowIndices.slice(start, start + pageSize);
 
     const sequentialRowIndices = paginatedRowIndices.map((originalRowIndex, i) => ({
       originalRowIndex,
-      sequentialRowIndex: start + i + 1
+      sequentialRowIndex: start + i + 1,
     }));
 
-
+    // 🔹 Step 7: Fetch display cells ONLY for the 30 paginated rows
     const sheetDataForDisplay = await SheetData.findAll({
-      where: {
-        sheetId,
-        headerId: { [Op.in]: allHeaderIds },
-        rowIndex: { [Op.in]: paginatedRowIndices },
-      },
+      where: { sheetId, headerId: { [Op.in]: allHeaderIds }, rowIndex: { [Op.in]: paginatedRowIndices } },
+      attributes: ['id', 'rowIndex', 'value', 'headerId'],
       raw: true,
     });
 
+    // ⚡ O(1) header lookup on display build
     const finalRows = new Map();
-
-    sheetDataForDisplay.forEach(entry => {
-      const header = sortedHeaders.find(h => h.id === entry.headerId);
+    for (const entry of sheetDataForDisplay) {
+      const header = displayHeaderById.get(entry.headerId);
+      if (!header) continue;
       const normalizedName = normalizeKey(header.name);
-      const row = finalRows.get(entry.rowIndex) || {};
+      let row = finalRows.get(entry.rowIndex);
+      if (!row) { row = {}; finalRows.set(entry.rowIndex, row); }
       row[normalizedName] = { value: entry.value, id: entry.id };
-      finalRows.set(entry.rowIndex, row);
-    });
+    }
 
-    // 🔹 Step 7: Build response
-    const responseHeaders = sortedHeaders.map(header => {
+    // 🔹 Step 8: Build response
+    const responseHeaders = normalizedDisplayHeaders.map(header => {
+      const normalizedName = header._normalizedName;
       const headerData = sequentialRowIndices.map(({ originalRowIndex, sequentialRowIndex }) => {
-        const normalizedName = normalizeKey(header.name);
         const entry = finalRows.get(originalRowIndex)?.[normalizedName] ?? { value: null };
         const { value, valid } = validateAndConvertValue(
           entry.value ?? null,
           header.columnType,
           header.criticalityLevel
         );
-
         return {
           id: entry.id || `${header.id}-${sequentialRowIndex}`,
           rowIndex: sequentialRowIndex,
           originalRowIndex,
           value,
-          valid
+          valid,
         };
       });
 
@@ -3775,28 +3733,25 @@ async function evaluateSheetDataWithConditions(req, res) {
         name: header.name,
         criticalityLevel: header.criticalityLevel,
         columnType: header.columnType,
-        data: headerData
+        data: headerData,
       };
     });
 
     return res.status(200).json({
       headers: responseHeaders,
-      totalErrorRows: errorRowIndices.length,
-      errorPages: [], // optional
+      totalErrorRows: 0,
+      errorPages: [],
       pagination: {
         currentPage,
         pageSize,
         totalRows: matchingRowIndices.length,
-        fullTotalRows: maxRowIndex,
-        totalPages: Math.ceil(matchingRowIndices.length / pageSize)
-      }
+        fullTotalRows: evalRows.size,
+        totalPages: Math.ceil(matchingRowIndices.length / pageSize),
+      },
     });
   } catch (error) {
     console.error('Error in evaluateSheetDataWithConditions:', error);
-    res.status(500).json({
-      error: 'Internal server error',
-      details: error.message,
-    });
+    res.status(500).json({ error: 'Internal server error', details: error.message });
   }
 }
 
@@ -3858,7 +3813,7 @@ async function deleteSheetDataByConditions(req, res) {
     // 🔹 Step 6: Evaluate conditions
     const matchingRowIndices = [];
 
-    for (let rowIndex = 1; rowIndex <= maxRowIndex; rowIndex++) {
+    for (let rowIndex = 0; rowIndex <= maxRowIndex; rowIndex++) {
       const rowData = evalRows.get(rowIndex) || {};
       const filteredRowData = {};
 
@@ -3988,7 +3943,7 @@ async function evaluateSheetDataAndAssign(req, res) {
     // 🔹 Step 5: Evaluate conditions
     const matchingRowIndices = [];
 
-    for (let rowIndex = 1; rowIndex <= maxRowIndex; rowIndex++) {
+    for (let rowIndex = 0; rowIndex <= maxRowIndex; rowIndex++) {
       const rowData = evalRows.get(rowIndex) || {};
 
       const filteredRowData = {};
@@ -4140,7 +4095,7 @@ async function evaluateSheetDataPreview(req, res) {
 
     // 🔹 Step 5: Evaluate conditions
     const allRowResults = [];
-    for (let rowIndex = 1; rowIndex <= maxRowIndex; rowIndex++) {
+    for (let rowIndex = 0; rowIndex <= maxRowIndex; rowIndex++) {
       const rowData = evalRows.get(rowIndex) || {};
       const filteredRowData = {};
 
@@ -4252,7 +4207,7 @@ async function evaluateSheetDataAndDelete(req, res) {
     // 🔹 Step 5: Evaluate conditions
     const matchingRowIndices = [];
 
-    for (let rowIndex = 1; rowIndex <= maxRowIndex; rowIndex++) {
+    for (let rowIndex = 0; rowIndex <= maxRowIndex; rowIndex++) {
       const rowData = evalRows.get(rowIndex) || {};
 
       const filteredRowData = {};

@@ -33,7 +33,9 @@ async function generateExcelFile({ headers, maxRowIndex, totalErrorRows, errorRo
   headerRow.commit();
 
   // Add data rows
-  for (let rowIndex = 1; rowIndex <= maxRowIndex; rowIndex++) {
+  for (let rowIndex = 0; rowIndex <= maxRowIndex; rowIndex++) {
+    if (!rowBuckets.has(rowIndex)) continue;
+    
     const rowData = headers.map(header => {
       // If this is a duplicate header, read from the original header's id in rowBuckets
       const lookupId = header._duplicateOf ?? header.id;
