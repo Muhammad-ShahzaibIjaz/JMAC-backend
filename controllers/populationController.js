@@ -8,7 +8,7 @@ const math = require('mathjs');
 const { OperationLog, SheetDataSnapshot } = require('../models');
 const { createExcelFile } = require('../services/SheetService');
 const { countBaseHeaderValues, getAllBaseHeaderValues, sortByType, detectType, splitIntoBuckets, extractRange, looselyNormalize, splitByCount, splitIntoValueAwareBuckets} = require('../utils/rangeHelper');
-const { sortHeadersFlexibleMatch } = require('./dataController')
+const { desiredOrder  } = require('../utils/headerOrderList');
 const fs = require('fs');
 
 const categorizer = async (req, res) => {
@@ -676,7 +676,19 @@ function prepareExportData(structuredData, nestedHeaders = [], exportOptions = {
   if (exportType === 'student_ids') {
     headers = ['Student_ID'];
   } else {
-    headers = Object.keys(structuredData[0] || {});
+    // All column names present in the data
+    const presentNames = Object.keys(structuredData[0] || {});
+
+    // ✅ Order names by desiredOrder; anything not in desiredOrder goes after, in original order.
+    const present = new Map(presentNames.map(name => [normalize(name), name]));
+    const ordered = desiredOrder
+      .map(name => present.get(normalize(name)))
+      .filter(Boolean);
+
+    const matched = new Set(ordered.map(normalize));
+    const extras = presentNames.filter(name => !matched.has(normalize(name)));
+
+    headers = [...ordered, ...extras];
   }
 
   return { headers, categoryData, includeHeaders };
@@ -693,12 +705,10 @@ async function exportStudentData(req, res) {
       exportOptions
     );
 
-    const sortedHeaders = sortHeadersFlexibleMatch(headers);
-
     console.log("Filtered data count for export:", categoryData.length);
 
     // Step 2: Create Excel file
-    const filePath = await createExcelFile(sortedHeaders, categoryData, includeHeaders, exportOptions.exportType);
+    const filePath = await createExcelFile(headers, categoryData, includeHeaders, exportOptions.exportType);
     res.download(filePath, err => {
       if (err) {
         console.error('Download failed:', err);
