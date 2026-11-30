@@ -319,27 +319,26 @@ async function getStructuredData(templateId, sheetId) {
     raw: true,
   });
 
-  // Step 1: Find max rowIndex
-  const maxRowIndex = sheetRows.reduce((max, row) => Math.max(max, row.rowIndex), 0);
-
-  // Step 2: Create a map of rowIndex → { headerName: value }
+  // Group by rowIndex → { headerName: value }
   const rows = new Map();
   for (const { rowIndex, headerId, value } of sheetRows) {
-    if (!rows.has(rowIndex)) rows.set(rowIndex, {});
-    rows.get(rowIndex)[headerNames[headerId]] = value;
+    let row = rows.get(rowIndex);
+    if (!row) { row = {}; rows.set(rowIndex, row); }
+    row[headerNames[headerId]] = value;
   }
 
-  // Step 3: Fill missing rows and missing header values with blanks
+  // ✅ Build ONLY from rows that physically exist, in ascending order.
+  //    (The old `for i = 1..maxRowIndex` invented a blank row for every
+  //     deleted/gap index, which then counted as a false "Blank".)
+  const existingRowIndices = [...rows.keys()].sort((a, b) => a - b);
+
   const structured = [];
-  for (let i = 1; i <= maxRowIndex; i++) {
-    const row = rows.get(i) || {};
+  for (const rowIndex of existingRowIndices) {
+    const row = rows.get(rowIndex);
     const filledRow = {};
-
     for (const header of headers) {
-      const headerName = header.name;
-      filledRow[headerName] = row[headerName] ?? ''; // blank if missing
+      filledRow[header.name] = row[header.name] ?? ''; // blank only for genuinely missing cells
     }
-
     structured.push(filledRow);
   }
 
