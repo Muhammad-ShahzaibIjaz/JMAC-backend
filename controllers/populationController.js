@@ -385,17 +385,17 @@ function handleNestedHeaders(nestedHeaders, data) {
           combinedMatches.push(...matchingRows);
         }
       } else if (start != null && end != null) {
-        // Handle "Blanks" as a special case
-        if (start === "Blanks" && end === "Blanks") {
+        // Handle "Blanks" / "Blank" as a special case (accept both spellings)
+        if ((start === "Blanks" || start === "Blank") && (end === "Blanks" || end === "Blank")) {
           for (let i = 0; i < buckets.length; i++) {
             const bucket = buckets[i];
             const matchingRows = bucket.filter(row => {
               const val = row[header];
-              return val === ''; // Match empty strings (blanks)
+              return val === '' || val == null; // Match empty strings and nulls (blanks)
             });
             combinedMatches.push(...matchingRows);
           }
-        } 
+        }
         // Handle "NULL" as a special case
         else if (start === "NULL" && end === "NULL") {
           for (let i = 0; i < buckets.length; i++) {
@@ -622,6 +622,14 @@ function manualDistribute(data, baseHeader, nestedHeaders = [], manualRanges = [
             if (map[norm]) filtered.push(...map[norm]);
           }
         }
+      } else if ((start === "Blanks" || start === "Blank") && (end === "Blanks" || end === "Blank")) {
+        // Blank bucket: match empty strings and nulls for a numeric/date header
+        for (let k = 0; k < categoryData.length; k++) {
+          const val = categoryData[k][header];
+          if (val == null || String(val).trim() === '') {
+            filtered.push(categoryData[k]);
+          }
+        }
       } else {
         for (let k = 0; k < categoryData.length; k++) {
           const val = parseFloat(categoryData[k][header]);
@@ -816,10 +824,126 @@ async function countHeaderValues(req, res) {
   }
 }
 
+const NUMERIC_RE = /^-?\d+(\.\d+)?$/;
+
+function normalizedHeaderName(name) {
+  return name?.toLowerCase().trim() ?? '';
+}
+
+async function getQualifiedHeaders(req, res) {
+  try {
+    const { id: templateId } = req.params;
+    // sheetId scopes value sampling to one sheet so the
+    // ("sheetId","headerId",value) index can serve an index-only scan.
+    const sheetId = req.query.sheetId || (req.body && req.body.sheetId);
+
+    if (!templateId || typeof templateId !== 'string' || templateId.trim().length === 0) {
+      return res.status(400).json({ error: 'Template ID is required and must be a non-empty string' });
+    }
+
+    const headers = await Header.findAll({
+      where: { templateId },
+      attributes: ['id', 'name'],
+      raw: true,
+    });
+    if (!headers || headers.length === 0) {
+      return res.status(404).json({ error: 'No headers found for this template' });
+    }
+
+    const sampleSize = 30;
+    const headerIds = headers.map(h => h.id);
+
+    // Scope to sheetId when provided (fast index-only path); otherwise fall
+    // back to sampling across all sheets (original behavior).
+    const sheetFilter = sheetId ? 'AND "sheetId" = :sheetId' : '';
+
+    const sampleRows = await sequelize.query(`
+      SELECT "headerId", "value"
+      FROM (
+        SELECT
+          "headerId",
+          "value",
+          ROW_NUMBER() OVER (PARTITION BY "headerId" ORDER BY "value") AS rn
+        FROM (
+          SELECT DISTINCT "headerId", TRIM("value") AS "value"
+          FROM "SheetData"
+          WHERE "headerId" IN (:headerIds)
+            ${sheetFilter}
+            AND "value" IS NOT NULL
+            AND TRIM("value") != ''
+            AND UPPER(TRIM("value")) != 'NULL'
+        ) dist
+      ) ranked
+      WHERE rn <= :sampleSize
+    `, {
+      replacements: sheetId
+        ? { headerIds, sampleSize, sheetId }
+        : { headerIds, sampleSize },
+      type: sequelize.QueryTypes.SELECT,
+    });
+
+    const valuesByHeader = new Map();
+    for (let i = 0; i < sampleRows.length; i++) {
+      const row = sampleRows[i];
+      let bucket = valuesByHeader.get(row.headerId);
+      if (bucket === undefined) {
+        bucket = [];
+        valuesByHeader.set(row.headerId, bucket);
+      }
+      bucket.push(row.value);
+    }
+
+    const headerMap = new Map(headers.map(h => [h.id, h]));
+    const qualifiedHeaders = [];
+
+    for (const [headerId, uniqueValues] of valuesByHeader) {
+      const header = headerMap.get(headerId);
+      const len = uniqueValues.length;
+      if (!header || len === 0) continue;
+
+      // Single pass: count numerics and track date-parseability (short-circuits).
+      let numericCount = 0;
+      let allDates = true;
+      for (let i = 0; i < len; i++) {
+        const val = uniqueValues[i];
+        if (NUMERIC_RE.test(val)) numericCount++;
+        if (allDates && isNaN(Date.parse(val))) allDates = false;
+      }
+
+      const numericConfidence = numericCount / len;
+
+      let inferredType = 'category';
+      if (numericConfidence > 0.8) {
+        inferredType = 'numeric';
+      } else if (allDates) {
+        inferredType = 'date';
+      }
+
+      qualifiedHeaders.push({ id: header.id, name: header.name, inferredType });
+    }
+
+    if (qualifiedHeaders.length === 0) {
+      return res.status(404).json({ error: 'No qualified headers with usable data' });
+    }
+
+    const orderMap = new Map(desiredOrder.map((name, i) => [normalizedHeaderName(name), i]));
+    const rankOf = new Map(
+      qualifiedHeaders.map(h => [h, orderMap.get(normalizedHeaderName(h.name)) ?? Infinity])
+    );
+    qualifiedHeaders.sort((a, b) => rankOf.get(a) - rankOf.get(b));
+
+    return res.status(200).json(qualifiedHeaders);
+  } catch (error) {
+    console.error('Error fetching qualified headers:', error.message);
+    return res.status(500).json({ error: error.message || 'Internal server error' });
+  }
+}
+
 module.exports = {
     categorizer,
     getDataWithRange,
     getCategoryStats,
+    getQualifiedHeaders,
     countStudentsByTemplate,
     exportStudentData,
     countHeaderValues

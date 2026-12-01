@@ -364,21 +364,34 @@ function normalizedHeader(name) {
   return name?.toLowerCase().trim() ?? '';
 }
 
+const NUMERIC_RE = /^-?\d+(\.\d+)?$/;
+
 async function getQualifiedHeaders(req, res) {
   try {
     const { id: templateId } = req.params;
+    // sheetId scopes the value-sampling to one sheet so the
+    // ("sheetId","headerId",value) index can serve an index-only scan.
+    const sheetId = req.query.sheetId || req.body?.sheetId;
 
     if (!templateId || typeof templateId !== 'string' || templateId.trim().length === 0) {
       return res.status(400).json({ error: 'Template ID is required and must be a non-empty string' });
     }
 
-    const headers = await Header.findAll({ where: { templateId } });
+    const headers = await Header.findAll({
+      where: { templateId },
+      attributes: ['id', 'name'],
+      raw: true,
+    });
     if (!headers || headers.length === 0) {
       return res.status(404).json({ error: 'No headers found for this template' });
     }
 
     const sampleSize = 30;
     const headerIds = headers.map(h => h.id);
+
+    // Build the WHERE: scope to sheetId when provided (fast path, uses the
+    // composite index). Falls back to all-sheets if no sheetId is passed.
+    const sheetFilter = sheetId ? 'AND "sheetId" = :sheetId' : '';
 
     const sampleRows = await sequelize.query(`
       SELECT "headerId", "value"
@@ -391,6 +404,7 @@ async function getQualifiedHeaders(req, res) {
           SELECT DISTINCT "headerId", TRIM("value") AS "value"
           FROM "SheetData"
           WHERE "headerId" IN (:headerIds)
+            ${sheetFilter}
             AND "value" IS NOT NULL
             AND TRIM("value") != ''
             AND UPPER(TRIM("value")) != 'NULL'
@@ -398,54 +412,60 @@ async function getQualifiedHeaders(req, res) {
       ) ranked
       WHERE rn <= :sampleSize
     `, {
-      replacements: { headerIds, sampleSize },
+      replacements: sheetId
+        ? { headerIds, sampleSize, sheetId }
+        : { headerIds, sampleSize },
       type: sequelize.QueryTypes.SELECT,
     });
 
     const valuesByHeader = new Map();
-    for (const row of sampleRows) {
-      if (!valuesByHeader.has(row.headerId)) {
-        valuesByHeader.set(row.headerId, []);
+    for (let i = 0; i < sampleRows.length; i++) {
+      const row = sampleRows[i];
+      let bucket = valuesByHeader.get(row.headerId);
+      if (bucket === undefined) {
+        bucket = [];
+        valuesByHeader.set(row.headerId, bucket);
       }
-      valuesByHeader.get(row.headerId).push(row.value);
+      bucket.push(row.value);
     }
 
     const headerMap = new Map(headers.map(h => [h.id, h]));
-
     const qualifiedHeaders = [];
 
     for (const [headerId, uniqueValues] of valuesByHeader) {
       const header = headerMap.get(headerId);
-      if (!header || uniqueValues.length === 0) continue;
+      const len = uniqueValues.length;
+      if (!header || len === 0) continue;
 
-      const numericCount = uniqueValues.filter(val => /^-?\d+(\.\d+)?$/.test(val)).length;
-      const numericConfidence = numericCount / uniqueValues.length;
+      let numericCount = 0;
+      let allDates = true;
+      for (let i = 0; i < len; i++) {
+        const val = uniqueValues[i];
+        if (NUMERIC_RE.test(val)) numericCount++;
+        if (allDates && isNaN(Date.parse(val))) allDates = false;
+      }
+
+      const numericConfidence = numericCount / len;
 
       let inferredType = 'category';
       if (numericConfidence > 0.8) {
         inferredType = 'numeric';
-      } else if (uniqueValues.every(val => !isNaN(Date.parse(val)))) {
+      } else if (allDates) {
         inferredType = 'date';
       }
 
-      qualifiedHeaders.push({
-        id: header.id,
-        name: header.name,
-        inferredType,
-      });
+      qualifiedHeaders.push({ id: header.id, name: header.name, inferredType });
     }
 
     if (qualifiedHeaders.length === 0) {
       return res.status(404).json({ error: 'No qualified headers with usable data' });
     }
 
-    // Sort: desiredOrder first, then everything else
     const orderMap = new Map(desiredOrder.map((name, i) => [normalizedHeader(name), i]));
-    qualifiedHeaders.sort((a, b) => {
-      const aIdx = orderMap.get(normalizedHeader(a.name)) ?? Infinity;
-      const bIdx = orderMap.get(normalizedHeader(b.name)) ?? Infinity;
-      return aIdx - bIdx;
-    });
+    const rankOf = new Map(
+      qualifiedHeaders.map(h => [h, orderMap.get(normalizedHeader(h.name)) ?? Infinity])
+    );
+    qualifiedHeaders.sort((a, b) => rankOf.get(a) - rankOf.get(b));
 
     res.status(200).json(qualifiedHeaders);
 
