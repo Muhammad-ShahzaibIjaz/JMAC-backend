@@ -165,7 +165,7 @@ const getElementMatrixMicroData = async (req, res) => {
     const acc = {};
     const ensure = (el) => {
       if (!acc[el]) {
-        acc[el] = { admitted: 0, netConfirmed: 0, sums: {}, totals: {}, nonGiftAid: { sum: 0, count: 0 }, awardSums: {}, revSums: {} };
+        acc[el] = { admitted: 0, netConfirmed: 0, sums: {}, totals: {}, nonGiftAid: { sum: 0, count: 0 }, awardSums: {}, revSums: {}, admittedRowIndexes: [] };
         AVERAGE_METRICS.forEach((m) => {
           acc[el].sums[m.key] = { sum: 0, count: 0 };
         });
@@ -187,18 +187,22 @@ const getElementMatrixMicroData = async (req, res) => {
     const admittedHeaderName = admittedDef?.targetHeader;
     const netConfirmedHeaderName = netConfirmedDef?.targetHeader;
  
-    for (const [, row] of rows) {
+    for (const [rowIndex, row] of rows) {
       const element = row[ELEMENT_NUMBER_HEADER];
       if (element === undefined || element === null || element === '') continue;
       const bucket = ensure(String(element));
- 
+
       // Admitted / Net Confirmed counts by status membership.
       const isAdmitted =
         admittedHeaderName && admittedSet.has(row[admittedHeaderName]);
       const isNetConfirmed =
         netConfirmedHeaderName && netConfirmedSet.has(row[netConfirmedHeaderName]);
- 
-      if (isAdmitted) bucket.admitted += 1;
+
+      if (isAdmitted) {
+        bucket.admitted += 1;
+        // Remember this admitted student's sheet rowIndex for export.
+        bucket.admittedRowIndexes.push(rowIndex);
+      }
       if (isNetConfirmed) bucket.netConfirmed += 1;
  
       // Average metrics are computed over NET CONFIRMED students only — e.g.
@@ -267,6 +271,9 @@ const getElementMatrixMicroData = async (req, res) => {
       const out = {
         admittedCount: b.admitted,
         netConfirmedCount: b.netConfirmed,
+        // Sheet rowIndexes of this element's admitted students (deduped), for
+        // the "download students" button in the Full Detail Matrix.
+        admittedRowIndexes: Array.from(new Set(b.admittedRowIndexes)),
       };
       // Averages (sum / count over net confirmed).
       for (const m of AVERAGE_METRICS) {
