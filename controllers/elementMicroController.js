@@ -63,6 +63,12 @@ const REVENUE_SUM_METRICS = [
 ];
 
 const ELEMENT_NUMBER_HEADER = 'Element_Number';
+// Per-student academic band column. We group net-confirmed students by this to
+// compute the Threshold Merit per academic band — no matrix layout needed.
+const ACADEMIC_BAND_HEADER = 'Academic_Band';
+// Header whose per-row value is averaged into the per-academic-band merit (same
+// source as avgInstMeritGift).
+const MERIT_GIFT_HEADER = 'Total_Institutional_Merit_Gift';
 
 const toNumber = (v) => {
   if (v === null || v === undefined || v === '') return null;
@@ -111,7 +117,7 @@ const getElementMatrixMicroData = async (req, res) => {
     // 4) Collect the header ids we need to read: element number, the status
     //    target header(s), the average-metric headers, and the sum-metric
     //    headers (plus Student_Financial_Need for the derived ratio).
-    const neededHeaderNames = new Set([ELEMENT_NUMBER_HEADER]);
+    const neededHeaderNames = new Set([ELEMENT_NUMBER_HEADER, ACADEMIC_BAND_HEADER]);
     if (admittedDef?.targetHeader) neededHeaderNames.add(admittedDef.targetHeader);
     if (netConfirmedDef?.targetHeader) neededHeaderNames.add(netConfirmedDef.targetHeader);
     AVERAGE_METRICS.forEach((m) => neededHeaderNames.add(m.header));
@@ -186,11 +192,32 @@ const getElementMatrixMicroData = async (req, res) => {
     const netConfirmedSet = new Set(netConfirmedDef?.selectedStatuses || []);
     const admittedHeaderName = admittedDef?.targetHeader;
     const netConfirmedHeaderName = netConfirmedDef?.targetHeader;
- 
+
+    // Per-ACADEMIC-BAND Threshold Merit. We read each student's Academic_Band
+    // directly from the row and group net-confirmed merit by it — no matrix
+    // layout needed. bandMerit is keyed by the raw band value (as a string).
+    const bandMerit = {}; // bandValue -> { sum, count }
+    // Each element's academic band (from its students' Academic_Band), so we can
+    // write the band's merit average back onto every element in that band. First
+    // non-empty band value seen for an element fixes it (an element belongs to
+    // one academic band).
+    const elementBand = {}; // elementNumber -> bandValue (string)
+
     for (const [rowIndex, row] of rows) {
       const element = row[ELEMENT_NUMBER_HEADER];
       if (element === undefined || element === null || element === '') continue;
       const bucket = ensure(String(element));
+
+      // This row's academic band (raw value, trimmed to a string). May be absent
+      // for a stray row; such rows just don't contribute to any band.
+      const bandRaw = row[ACADEMIC_BAND_HEADER];
+      const bandKey =
+        bandRaw === undefined || bandRaw === null || String(bandRaw).trim() === ''
+          ? null
+          : String(bandRaw).trim();
+      if (bandKey !== null && elementBand[String(element)] === undefined) {
+        elementBand[String(element)] = bandKey;
+      }
 
       // Admitted / Net Confirmed counts by status membership.
       const isAdmitted =
@@ -221,7 +248,19 @@ const getElementMatrixMicroData = async (req, res) => {
           const n = toNumber(row[m.header]);
           if (n !== null) bucket.totals[m.key] += n;
         }
- 
+
+        // Add this net-confirmed student's merit to its ACADEMIC-BAND running
+        // sum, so the band average spans every net-confirmed student in the band
+        // (across all its elements), not one element's value.
+        if (bandKey !== null) {
+          const merit = toNumber(row[MERIT_GIFT_HEADER]);
+          if (merit !== null) {
+            if (!bandMerit[bandKey]) bandMerit[bandKey] = { sum: 0, count: 0 };
+            bandMerit[bandKey].sum += merit;
+            bandMerit[bandKey].count += 1;
+          }
+        }
+
         // Non-gift aid = Total_Federal_Work_Aid + FNFL amount.
         // FNFL: scan Awd_CR1..20; wherever the code is exactly "FNFL", add the
         // paired Awd_Amt{i}. No acceptance-status filter (per instruction).
@@ -264,6 +303,27 @@ const getElementMatrixMicroData = async (req, res) => {
       }
     }
  
+    // Per-academic-band merit average = Total_Institutional_Merit_Gift averaged
+    // over all net-confirmed students in that band. Keyed by the raw Academic_Band
+    // value. Dynamic — the bands are whatever distinct values the data holds.
+    const meritByBandValue = {}; // bandValue -> average
+    for (const [bandKey, agg] of Object.entries(bandMerit)) {
+      meritByBandValue[bandKey] = agg.count > 0 ? agg.sum / agg.count : 0;
+    }
+    // Ordered list of the distinct academic bands (numeric sort when the values
+    // are numbers, else lexical), so the Threshold Merit row lines up column by
+    // column: band values sorted ascending -> column 0, 1, 2 …
+    const sortedBandValues = Object.keys(meritByBandValue).sort((a, b) => {
+      const na = Number(a);
+      const nb = Number(b);
+      if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+    // The Threshold Merit row, one value per academic band in that order.
+    const thresholdMeritByAcademicBand = sortedBandValues.map(
+      (bv) => meritByBandValue[bv]
+    );
+
     // 7) Finalize: averages, sums, and the derived ratio. Yield is derived on
     //    the frontend (netConfirmed / admitted) since it recomputes live.
     const elements = {};
@@ -280,6 +340,17 @@ const getElementMatrixMicroData = async (req, res) => {
         const { sum, count } = b.sums[m.key];
         out[m.key] = count > 0 ? sum / count : 0;
       }
+      // Override avgInstMeritGift with this element's ACADEMIC-BAND average, so
+      // every element in a band shows that band's merit figure (matching the
+      // Threshold Merit row). Uses the element's own band (from its students'
+      // Academic_Band). When the element has no band or the band has no value,
+      // the per-element average above stands.
+      const elBand = elementBand[String(element)];
+      if (elBand !== undefined && meritByBandValue[elBand] !== undefined) {
+        out.avgInstMeritGift = meritByBandValue[elBand];
+      }
+      // Expose which academic band this element is in (raw value), for the UI.
+      out.academicBand = elBand !== undefined ? elBand : null;
       // Sums (total over net confirmed) — e.g. Total Inst. Gift.
       for (const m of SUM_METRICS) {
         out[m.key] = b.totals[m.key];
@@ -307,6 +378,14 @@ const getElementMatrixMicroData = async (req, res) => {
     return res.status(200).json({
       populationName: population.ruleName,
       elements,
+      // Threshold Merit per academic band, one value per distinct Academic_Band,
+      // ordered by band value ascending (column 0, 1, 2 …).
+      thresholdMeritByAcademicBand,
+      // The band values in that same order, so the frontend can label/align the
+      // columns to the actual academic bands rather than assume a count.
+      academicBandValues: sortedBandValues,
+      // Merit average keyed by raw band value, for direct lookup.
+      meritByAcademicBand: meritByBandValue,
     });
   } catch (error) {
     console.error('Error building element matrix micro data:', error);
