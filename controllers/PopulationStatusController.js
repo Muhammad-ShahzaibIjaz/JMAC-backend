@@ -2738,6 +2738,171 @@ async function getPreviousCensusStats(req, res) {
 }
 
 
+const REVENUE_HEADERS = [
+  '2_Semester_Tuition',
+  '2_Semester_Fees',
+  'Net_Tuition/Fee_Revenue',
+  'Net_Tuition_Revenue',
+  'Total_Institutional_Gift',
+];
+
+const zeroTotals = () => ({
+  grossTuitionAndFee: 0,
+  grossTuition: 0,
+  netTuitionAndFee: 0,
+  netTuition: 0,
+  totalInstitutionalGift: 0,
+});
+
+
+async function sumRevenueColumns(sheetId, rowIndexes, templateId) {
+  if (!sheetId || !rowIndexes || rowIndexes.length === 0) {
+    return zeroTotals();
+  }
+
+  const headers = await Header.findAll({
+    where: { templateId, name: { [Op.in]: REVENUE_HEADERS } },
+    attributes: ['id', 'name'],
+    raw: true,
+  });
+
+  // name -> headerId, and the reverse for fast attribution while summing.
+  const idByName = {};
+  const nameById = {};
+  headers.forEach((h) => {
+    idByName[h.name] = h.id;
+    nameById[h.id] = h.name;
+  });
+
+  const wantedIds = Object.values(idByName);
+  if (wantedIds.length === 0) return zeroTotals();
+
+  const dataRows = await SheetData.findAll({
+    where: {
+      sheetId,
+      rowIndex: { [Op.in]: rowIndexes },
+      headerId: { [Op.in]: wantedIds },
+    },
+    attributes: ['headerId', 'value'],
+    raw: true,
+  });
+
+  const sums = {
+    '2_Semester_Tuition': 0,
+    '2_Semester_Fees': 0,
+    'Net_Tuition/Fee_Revenue': 0,
+    'Net_Tuition_Revenue': 0,
+    'Total_Institutional_Gift': 0,
+  };
+
+  for (const row of dataRows) {
+    const name = nameById[row.headerId];
+    if (!name) continue;
+
+    let raw = row.value;
+    if (typeof raw === 'string' && raw.includes('%')) {
+      raw = raw.replace('%', '').trim();
+    }
+    const val = parseFloat(raw);
+    if (isNaN(val)) continue;
+
+    sums[name] += val;
+  }
+
+  return {
+    // Gross Tuition and Fee Revenue = 2_Semester_Tuition + 2_Semester_Fees
+    grossTuitionAndFee: Math.round(sums['2_Semester_Tuition'] + sums['2_Semester_Fees']),
+    // Gross Tuition Revenue = 2_Semester_Tuition
+    grossTuition: Math.round(sums['2_Semester_Tuition']),
+    // Net Tuition and Fee Revenue = Net_Tuition/Fee_Revenue
+    netTuitionAndFee: Math.round(sums['Net_Tuition/Fee_Revenue']),
+    // Net Tuition Revenue = Net_Tuition_Revenue
+    netTuition: Math.round(sums['Net_Tuition_Revenue']),
+    // Total Institutional Gift Aid = Total_Institutional_Gift
+    totalInstitutionalGift: Math.round(sums['Total_Institutional_Gift']),
+  };
+}
+
+const getRevenueTotals = async (req, res) => {
+  const {
+    selectedDate,
+    previousYearDate,
+    twoYearsAgoDate,
+    templateId,
+    populationRuleId,
+    statusId, // the selected Admission Funnel Stage (PopulationStatus id)
+  } = req.body;
+
+  try {
+    if (!selectedDate || !templateId || !populationRuleId || !statusId) {
+      return res.status(400).json({
+        error: 'selectedDate, templateId, populationRuleId, and statusId are required',
+      });
+    }
+
+    const selectedYear = new Date(selectedDate).getFullYear();
+    const previousYear = selectedYear - 1;
+    const twoYearsAgo = selectedYear - 2;
+
+    const sheetIds = {
+      [selectedYear]: await getSheetIdBySubmissionDate(selectedDate, templateId),
+      [previousYear]: await getSheetIdBySubmissionDate(previousYearDate, templateId),
+      [twoYearsAgo]: await getSheetIdBySubmissionDate(twoYearsAgoDate, templateId),
+    };
+
+    // Resolve the selected funnel stage once (same definition applies to all years).
+    const status = await getStatuses(statusId);
+    if (!status) {
+      return res.status(404).json({ error: 'Selected funnel stage not found' });
+    }
+    const { selectedStatuses, targetHeader } = status;
+
+    const { conditions, headers } = await getRuleConditionsAndHeaders(populationRuleId);
+
+    const yearPromises = Object.entries(sheetIds).map(async ([yearLabel, sheetId]) => {
+      if (!sheetId) {
+        return { yearLabel, totals: zeroTotals() };
+      }
+
+      // 1. rows in the selected population
+      const matchingRows = await applyPopulationRule(templateId, sheetId, conditions, headers);
+      if (matchingRows.length === 0) {
+        return { yearLabel, totals: zeroTotals() };
+      }
+
+      // 2. narrow to the selected funnel stage
+      const { rowIndexes } = await calculateStatusStudents(
+        sheetId,
+        selectedStatuses,
+        targetHeader,
+        templateId,
+        matchingRows
+      );
+      if (!rowIndexes || rowIndexes.length === 0) {
+        return { yearLabel, totals: zeroTotals() };
+      }
+
+      // 3. sum the five revenue columns over those rows
+      const totals = await sumRevenueColumns(sheetId, rowIndexes, templateId);
+      return { yearLabel, totals };
+    });
+
+    const yearResults = await Promise.all(yearPromises);
+
+    // Build the response keyed by year, e.g. { "2024": {...}, "2025": {...}, "2026": {...} }
+    const results = {};
+    yearResults.forEach(({ yearLabel, totals }) => {
+      results[yearLabel] = totals;
+    });
+
+    return res.status(200).json(results);
+  } catch (err) {
+    console.error('Error while getting revenue totals:', err);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+};
+
+
 module.exports = {
     savePopulationStatus,
     savePopulationSubmissionDate,
@@ -2762,5 +2927,6 @@ module.exports = {
     applyPopulationRule,
     getSheetIdBySubmissionDate,
     getStatusesByTemplateId,
-    calculateStatusStudents
+    calculateStatusStudents,
+    getRevenueTotals
 };

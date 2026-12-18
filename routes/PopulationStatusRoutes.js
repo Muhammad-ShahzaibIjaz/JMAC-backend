@@ -16,6 +16,7 @@ router.delete('/submission/:id', verifyToken, verifyUserActive, populationStatus
 router.post('/closest-dates', verifyToken, verifyUserActive, populationStatusController.findClosestPreviousDate);
 router.post('/headcount-by-year', verifyToken, verifyUserActive, populationStatusController.getStudentHeadCountByYear);
 router.post('/kpi-of-students', verifyToken, verifyUserActive, populationStatusController.getKPIOfStudents);
+router.post('/revenue-totals', verifyToken, verifyUserActive, populationStatusController.getRevenueTotals);
 router.post('/financial-aids', verifyToken, verifyUserActive, populationStatusController.getFinancialAidsValues);
 router.post('/fafsa-filer-summary', verifyToken, verifyUserActive, populationStatusController.getFAFSAFilerSummary);
 router.post('/award-stats', verifyToken, verifyUserActive, populationStatusController.getAwardStats);
