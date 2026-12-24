@@ -3,6 +3,14 @@ const { DataTypes, Op, QueryTypes, fn, col } = require('sequelize');
 const { Header, SheetData, PopulationStatus } = require('../models');
 const { getRuleConditionsAndHeaders, applyPopulationRule, getSheetIdBySubmissionDate } = require('./PopulationStatusController');
 
+// Strip $ , % before parsing, like elementMicroController's toNumber, so cells
+// such as "$1,234" or "70.33%" don't parse as NaN / truncated.
+const toNumber = (v) => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = parseFloat(String(v).replace(/[$,%]/g, '').trim());
+  return Number.isNaN(n) ? null : n;
+};
+
 
 
 const getStatusesByTemplateId = async (templateId) => {
@@ -38,35 +46,36 @@ const getElementEnrollmentStats = async (templateId, sheetId, allowedRowIndexes 
   const admittedValues = new Set((admittedStatus.selectedStatuses || []).map(v => v.toString().trim()));
   const enrolledValues = new Set((enrolledStatus.selectedStatuses || []).map(v => v.toString().trim()));
 
-  // Both use the same targetHeader (Admissions_Funnel_Stage), but resolve from admitted config
-  const funnelHeaderName = admittedStatus.targetHeader;
+  // Each status resolves against its own targetHeader (they may differ).
+  const admittedHeaderName = admittedStatus.targetHeader;
+  const enrolledHeaderName = enrolledStatus.targetHeader;
 
-
-  // Step 2: Fetch both headers in one query
+  // Step 2: Fetch Element_Number + both status headers in one query
   const headers = await Header.findAll({
     where: {
       templateId,
-      name: { [Op.in]: ['Element_Number', funnelHeaderName] },
+      name: { [Op.in]: ['Element_Number', admittedHeaderName, enrolledHeaderName] },
     },
     attributes: ['id', 'name'],
     raw: true,
   });
-
-  if (headers.length < 2) {
-    throw new Error('Required headers not found');
-  }
 
   // Map header IDs
   const headerMap = {};
   headers.forEach(h => { headerMap[h.name] = h.id; });
 
   const elementHeaderId = headerMap['Element_Number'];
-  const funnelHeaderId = headerMap[funnelHeaderName];
+  const admittedHeaderId = headerMap[admittedHeaderName];
+  const enrolledHeaderId = headerMap[enrolledHeaderName];
+
+  if (!elementHeaderId || !admittedHeaderId || !enrolledHeaderId) {
+    throw new Error('Required headers not found');
+  }
 
   // Step 3: Fetch all relevant rows — scoped to allowedRowIndexes if provided
   const where = {
     sheetId,
-    headerId: { [Op.in]: [elementHeaderId, funnelHeaderId] },
+    headerId: { [Op.in]: [elementHeaderId, admittedHeaderId, enrolledHeaderId] },
   };
   if (allowedRowIndexes && allowedRowIndexes.length > 0) {
     where.rowIndex = { [Op.in]: allowedRowIndexes };
@@ -86,10 +95,16 @@ const getElementEnrollmentStats = async (templateId, sheetId, allowedRowIndexes 
   const rowMap = {};
   for (const row of rows) {
     if (!rowMap[row.rowIndex]) rowMap[row.rowIndex] = {};
+    // Separate ifs, not else-if: when both statuses share one header the same
+    // cell must fill both values.
     if (row.headerId === elementHeaderId) {
       rowMap[row.rowIndex].elementNumber = row.value;
-    } else if (row.headerId === funnelHeaderId) {
-      rowMap[row.rowIndex].funnelValue = row.value;
+    }
+    if (row.headerId === admittedHeaderId) {
+      rowMap[row.rowIndex].admittedValue = row.value;
+    }
+    if (row.headerId === enrolledHeaderId) {
+      rowMap[row.rowIndex].enrolledValue = row.value;
     }
   }
 
@@ -97,7 +112,8 @@ const getElementEnrollmentStats = async (templateId, sheetId, allowedRowIndexes 
 
   for (const [rowIndex, data] of Object.entries(rowMap)) {
     const element = data.elementNumber;
-    const funnelVal = (data.funnelValue || '').toString().trim();
+    const admittedVal = (data.admittedValue || '').toString().trim();
+    const enrolledVal = (data.enrolledValue || '').toString().trim();
 
     if (!element) continue;
 
@@ -110,13 +126,13 @@ const getElementEnrollmentStats = async (templateId, sheetId, allowedRowIndexes 
       };
     }
 
-    // Bucket independently — each based on its own selectedStatuses match
-    if (admittedValues.has(funnelVal)) {
+    // Bucket independently — each against its own status header + selectedStatuses
+    if (admittedValues.has(admittedVal)) {
       stats[element].admittedCount++;
       stats[element].admittedRowIndexes.push(Number(rowIndex));
     }
- 
-    if (enrolledValues.has(funnelVal)) {
+
+    if (enrolledValues.has(enrolledVal)) {
       stats[element].enrolledCount++;
       stats[element].enrolledRowIndexes.push(Number(rowIndex));
     }
@@ -173,8 +189,8 @@ const getAverageRevenueAndDiscount = async (templateId, sheetId, enrolledRowInde
   let needMetWithGiftAidSum = 0, needMetWithGiftAidCount = 0;
 
   for (const row of rows) {
-    const val = parseFloat(row.value);
-    if (isNaN(val)) continue;
+    const val = toNumber(row.value);
+    if (val === null) continue;
 
     if (row.headerId === revenueHeaderId) {
       revenueSum += val;
